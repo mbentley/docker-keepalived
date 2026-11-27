@@ -7,6 +7,7 @@ Minimal Alpine-based [keepalived](https://www.keepalived.org/) image for running
 * [Usage](#usage)
 * [Required capabilities](#required-capabilities)
 * [Configuration](#configuration)
+* [Reloading the config](#reloading-the-config)
 * [Entrypoint behavior](#entrypoint-behavior)
 * [Example: HA HAProxy on macvlan](#example-ha-haproxy-on-macvlan)
 * [Optional: realtime scheduling](#optional-realtime-scheduling)
@@ -14,31 +15,33 @@ Minimal Alpine-based [keepalived](https://www.keepalived.org/) image for running
 
 ## Usage
 
-The image does not ship a config file; you must mount one:
+The image does not ship a config file. Mount a directory containing `keepalived.conf` at `/etc/keepalived`:
 
 ```bash
 docker run -d \
   --name keepalived \
   --cap-add NET_ADMIN \
-  --cap-add NET_BROADCAST \
   --cap-add NET_RAW \
-  -v "${PWD}/keepalived.conf:/etc/keepalived/keepalived.conf:ro" \
+  -v "${PWD}/keepalived:/etc/keepalived:ro" \
   mbentley/keepalived
 ```
 
+Mount the directory rather than the single file. Most editors save by writing a new file and renaming it over the old one, and a single-file bind mount stays pinned to the old file, so the container wouldn't see your edits. The directory is also a convenient place for any track/notify scripts.
+
 ## Required capabilities
 
-| Capability      | Why                                          |
-| --------------- | -------------------------------------------- |
-| `NET_ADMIN`     | Add/remove the virtual IP on the interface   |
-| `NET_BROADCAST` | Send gratuitous ARP when taking over the VIP |
-| `NET_RAW`       | Open the raw socket used for VRRP adverts    |
+| Capability  | Why                                                                     |
+| ----------- | ----------------------------------------------------------------------- |
+| `NET_ADMIN` | Add/remove the virtual IP on the interface                              |
+| `NET_RAW`   | Raw/packet sockets for VRRP adverts and gratuitous ARP on VIP takeover |
+
+`NET_RAW` is in Docker's default capability set, so only `NET_ADMIN` is strictly required with Docker. It's listed explicitly for runtimes or configurations that drop it.
 
 Without these, keepalived will start but log permission errors when it tries to open the VRRP socket or add the address.
 
 ## Configuration
 
-The default config path is `/etc/keepalived/keepalived.conf`. A minimal config for testing:
+The config must be at `/etc/keepalived/keepalived.conf`; the entrypoint checks that path and won't start without it. A minimal config for testing:
 
 ```nginx
 global_defs {
@@ -55,6 +58,7 @@ vrrp_instance STUB {
 
   authentication {
     auth_type PASS
+    # max 8 characters; see the startup check below
     auth_pass stubpass
   }
 
@@ -72,6 +76,19 @@ With no peer, the instance will transition to `MASTER` after a few seconds:
 (STUB) Entering MASTER STATE
 ```
 
+Notes:
+
+* `authentication` is optional. `auth_type PASS` sends the password in cleartext, so it only protects against accidentally mixing up two VRRP clusters, not against an attacker. If you use it, both nodes must match.
+* Don't use `vrrp_strict` unless you know you need it. It enforces strict RFC compliance: it rejects `authentication` (which stops the container at startup) and adds firewall rules inside the container that block traffic to the VIP other than VRRP.
+
+## Reloading the config
+
+keepalived reloads its config on `SIGHUP`. A reload skips the entrypoint's startup check, so validate first:
+
+```bash
+docker exec keepalived keepalived --config-test && docker kill -s HUP keepalived
+```
+
 ## Entrypoint behavior
 
 `CMD` holds the full keepalived command:
@@ -80,18 +97,27 @@ With no peer, the instance will transition to `MASTER` after a few seconds:
 keepalived --dont-fork --log-console --no-syslog -f /etc/keepalived/keepalived.conf
 ```
 
-To change arguments, override the whole command rather than appending to it:
+To change arguments, override the whole command rather than appending to it. Keep the config at `/etc/keepalived/keepalived.conf`:
 
 ```bash
 docker run ... mbentley/keepalived \
-  keepalived --dont-fork --log-console --no-syslog --log-detail -f /etc/keepalived/custom.conf
+  keepalived --dont-fork --log-console --no-syslog --log-detail -f /etc/keepalived/keepalived.conf
 ```
 
-When the command is `keepalived` (or a path ending in `/keepalived`, such as `/usr/sbin/keepalived`), the entrypoint runs pre-flight checks before starting:
+When the command is `keepalived` (or a path ending in `/keepalived`, such as `/usr/sbin/keepalived`), the entrypoint runs a startup check before starting:
 
-1. Determines the config file from `-f <path>`, `--use-file <path>`, or `--use-file=<path>` (defaults to `/etc/keepalived/keepalived.conf`)
-2. Exits with an error if the config file doesn't exist (keepalived on its own exits silently with no config)
-3. Validates the config with `keepalived -t`; the container exits if the config is invalid
+1. Exits with an error if `/etc/keepalived/keepalived.conf` doesn't exist (keepalived on its own exits silently with no config)
+2. Runs the same command with `--config-test` added; the container exits if the check fails
+
+The check treats **warnings as errors**. Things keepalived would normally just log and work around will stop the container instead, for example:
+
+| Log message                                       | Cause                                             |
+| ------------------------------------------------- | ------------------------------------------------- |
+| `Truncating auth_pass to 8 characters`            | `auth_pass` is longer than 8 characters           |
+| `Disabling track script ... not found/accessible` | A `vrrp_script` path doesn't exist in this image   |
+| `unknown state 'X', defaulting to BACKUP`         | Typo in `state` (must be `MASTER` or `BACKUP`)    |
+
+This is deliberate. A config that "mostly works" is how you end up with two masters or a VIP that never moves. If the container keeps restarting, run `docker logs keepalived` and fix whatever is printed just before it exits.
 
 Any other command (for example, `sh` for debugging) is run as-is without checks:
 
@@ -101,7 +127,10 @@ docker run -it --rm mbentley/keepalived sh
 
 ## Example: HA HAProxy on macvlan
 
-Run keepalived as the owner of the macvlan network namespace and have HAProxy share it with `network_mode: service:keepalived`. Each node gets its own macvlan IP; the VIP floats between them.
+keepalived and HAProxy need to share a network namespace: keepalived puts the VIP on the interface and HAProxy serves traffic on it. Rather than having one of them own the namespace, a tiny pause container owns it (the same pattern Kubernetes uses for pods), and both join it with `network_mode: service:netns`.
+
+The reason: when the container that owns a namespace is restarted or recreated, every container that joined it loses its network entirely (only `lo` is left) until it is recreated as well. The pause image does nothing but sleep and never changes, so update tooling never recreates it. keepalived and HAProxy can then each be updated or restarted on their own.
+Each node gets its own macvlan IP; the VIP floats between them.
 
 | Node | Container IP   | Priority |
 | ---- | -------------- | -------- |
@@ -113,26 +142,29 @@ Run keepalived as the owner of the macvlan network namespace and have HAProxy sh
 
 ```yaml
 services:
-  keepalived:
-    image: mbentley/keepalived
+  # owns the network namespace so keepalived/haproxy can be recreated independently
+  netns:
+    image: mbentley/pause
     networks:
       lan:
         ipv4_address: 192.168.1.11
+    restart: unless-stopped
+
+  keepalived:
+    image: mbentley/keepalived
+    network_mode: service:netns
     cap_add:
       - NET_ADMIN
-      - NET_BROADCAST
       - NET_RAW
     volumes:
-      - ./keepalived.conf:/etc/keepalived/keepalived.conf:ro
+      - ./keepalived:/etc/keepalived:ro
     restart: unless-stopped
 
   haproxy:
     image: haproxy:3.2
-    network_mode: service:keepalived
-    depends_on:
-      - keepalived
+    network_mode: service:netns
     volumes:
-      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - ./haproxy:/usr/local/etc/haproxy:ro
     restart: unless-stopped
 
 networks:
@@ -140,7 +172,7 @@ networks:
     external: true
 ```
 
-`keepalived.conf` (node A; on node B, set `priority 100` and swap `unicast_src_ip` / `unicast_peer`):
+`keepalived/keepalived.conf` (node A; on node B, set `priority 100` and swap `unicast_src_ip` / `unicast_peer`):
 
 ```nginx
 global_defs {
@@ -178,7 +210,7 @@ vrrp_instance HAPROXY {
 }
 ```
 
-Relevant `haproxy.cfg` bits:
+Relevant `haproxy/haproxy.cfg` bits:
 
 ```haproxy
 # health endpoint for keepalived's track_script
@@ -195,7 +227,9 @@ frontend https
 
 Notes:
 
-* Because HAProxy shares keepalived's network namespace, recreating the keepalived container requires recreating HAProxy as well. `docker compose up` handles this; a bare `docker restart keepalived` does not.
+* If HAProxy is down, `chk_haproxy` fails and keepalived releases the VIP so the other node takes over.
+* If keepalived is killed hard (`docker kill`, OOM), it can't remove the VIP, and because the namespace outlives it, the VIP stays on this node while the other node takes over (both have it). keepalived removes the leftover VIP as soon as it starts again, which `restart: unless-stopped` does within seconds. A normal `docker stop` or recreate removes the VIP cleanly.
+* Changing the `netns` service's config (e.g. its IP) makes Compose recreate it, and `keepalived`/`haproxy` with it. That's expected; just don't put anything in it that changes often.
 * Use `nopreempt` in the `vrrp_instance` if you don't want the VIP to move back automatically when the higher-priority node recovers.
 * Avoid `use_vmac`; it tries to create a macvlan on top of the container's macvlan interface. Gratuitous ARP is sufficient.
 * As with any macvlan setup, the Docker host itself can't reach the container IPs or the VIP directly.
