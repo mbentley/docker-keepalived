@@ -41,7 +41,9 @@ Without these, keepalived will start but log permission errors when it tries to 
 
 ## Configuration
 
-The config must be at `/etc/keepalived/keepalived.conf`; the entrypoint checks that path and won't start without it. A minimal config for testing:
+The config must be at `/etc/keepalived/keepalived.conf`; the entrypoint checks that path and won't start without it. To keep your config somewhere else on the host, change the left side of the mount, e.g. `-v /srv/ha/keepalived:/etc/keepalived:ro`.
+
+A minimal config for testing:
 
 ```nginx
 global_defs {
